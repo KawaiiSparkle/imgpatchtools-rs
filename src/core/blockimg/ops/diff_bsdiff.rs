@@ -59,10 +59,8 @@ pub fn cmd_bsdiff(ctx: &mut CommandContext, cmd: &TransferCommand) -> Result<()>
         .context("bsdiff: missing target_ranges")?;
     let patch_offset = cmd.patch_offset.context("bsdiff: missing patch_offset")?;
     let patch_len = cmd.patch_len.context("bsdiff: missing patch_len")?;
-    let src_ranges = cmd
-        .src_ranges
-        .as_ref()
-        .context("bsdiff: missing src_ranges")?;
+    let empty_ranges = crate::util::rangeset::RangeSet::new();
+    let src_ranges = cmd.src_ranges.as_ref().unwrap_or(&empty_ranges);
 
     // ========================================================================
     // Step 1: 目标预检（流式哈希，不存储数据）
@@ -91,8 +89,12 @@ pub fn cmd_bsdiff(ctx: &mut CommandContext, cmd: &TransferCommand) -> Result<()>
     // ========================================================================
     // Step 2: 加载源数据（支持 stash refs，容错加载）
     // ========================================================================
-    let src_data =
-        ctx.load_src_blocks(src_ranges, &cmd.src_stash_refs, cmd.src_buffer_map.as_ref())?;
+    let src_data = ctx.load_src_blocks(
+        src_ranges,
+        &cmd.src_stash_refs,
+        cmd.src_buffer_map.as_ref(),
+        cmd.src_block_count,
+    )?;
 
     // ========================================================================
     // Step 3: 源哈希验证（二进制比较）

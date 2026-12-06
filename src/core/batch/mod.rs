@@ -447,20 +447,37 @@ fn process_patch_partition(
     part: &str,
     is_full: bool,
 ) -> Result<()> {
-    let script = ota::read_update_script_from_zip(ota_path)?;
-    let info = ota::parse_apply_patch(&script, part)?;
-
     let source = workdir.join(format!("{part}.img"));
     let target = workdir.join(format!("{part}.img"));
 
-    // In a full OTA, if a full image ships directly, just extract it.
-    if is_full {
+    // If a full image ships directly (full OTA boot.img/vbmeta.img, or an
+    // incremental misc image such as dtb.img), just extract it.  Do this
+    // before parsing apply_patch: these entries have no apply_patch command.
+    {
         for entry in [format!("{part}.img"), format!("{part}.img.br")] {
-            if ota::extract_from_zip(ota_path, &entry, &target).is_ok() {
+            let extracted = if entry.ends_with(".br") {
+                workdir.join(&entry)
+            } else {
+                target.clone()
+            };
+            if ota::extract_from_zip(ota_path, &entry, &extracted).is_ok() {
+                if entry.ends_with(".br") {
+                    let input = fs::File::open(&extracted)?;
+                    let mut reader = brotli::Decompressor::new(input, 512 * 1024);
+                    let mut output = fs::File::create(&target)?;
+                    std::io::copy(&mut reader, &mut output)
+                        .with_context(|| format!("decompress full image {entry}"))?;
+                }
                 log::info!("{part}: extracted full image from package");
                 return Ok(());
             }
         }
+    }
+
+    let script = ota::read_update_script_from_zip(ota_path)?;
+    let info = ota::parse_apply_patch(&script, part)?;
+
+    if is_full {
         // Otherwise fall through: apply the patch (typically against an empty source).
         if !source.exists() {
             let size = info.target_size;
@@ -478,7 +495,15 @@ fn process_patch_partition(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| format!("{part}.img.p"));
     let patch_dest = workdir.join(&patch_name);
-    for candidate in [format!("patch/{patch_name}"), patch_name.clone()] {
+    // updater-script parsing may resolve an unusual patch path; fall back to
+    // the canonical patch/<part>.img.p member used by these packages.
+    let fallback = format!("{part}.img.p");
+    for candidate in [
+        format!("patch/{patch_name}"),
+        patch_name.clone(),
+        format!("patch/{fallback}"),
+        fallback,
+    ] {
         if ota::extract_from_zip(ota_path, &candidate, &patch_dest).is_ok() {
             break;
         }
@@ -527,6 +552,17 @@ fn scan_ota_partitions(ota_path: &Path) -> Result<Vec<String>> {
             && !rest.is_empty()
         {
             parts.insert(rest.to_string());
+        }
+
+        // Direct full images (boot.img, dtb.img, vbmeta.img, ...).  These are
+        // present only in full OTA packages; inc packages use *.img.p instead.
+        for suffix in [".img.br", ".img"] {
+            if let Some(rest) = basename.strip_suffix(suffix)
+                && !rest.is_empty()
+                && !entries.iter().any(|e| e.ends_with(&format!("{rest}.transfer.list")))
+            {
+                parts.insert(rest.to_string());
+            }
         }
     }
 

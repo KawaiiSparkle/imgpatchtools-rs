@@ -19,10 +19,8 @@ pub fn cmd_imgdiff(ctx: &mut CommandContext, cmd: &TransferCommand) -> Result<()
     let patch_len = cmd.patch_len.context("imgdiff: missing patch_len")?;
 
     // Get source ranges - required for imgdiff
-    let src_ranges = cmd
-        .src_ranges
-        .as_ref()
-        .context("imgdiff: missing src_ranges")?;
+    let empty_ranges = crate::util::rangeset::RangeSet::new();
+    let src_ranges = cmd.src_ranges.as_ref().unwrap_or(&empty_ranges);
 
     // Step 1: Check if target already has expected content (resumable OTA)
     if let Some(ref expected_tgt_hash) = cmd.target_hash {
@@ -45,8 +43,12 @@ pub fn cmd_imgdiff(ctx: &mut CommandContext, cmd: &TransferCommand) -> Result<()
     }
 
     // Step 2: Load source blocks (支持 stash refs，容错加载)
-    let src_data =
-        ctx.load_src_blocks(src_ranges, &cmd.src_stash_refs, cmd.src_buffer_map.as_ref())?;
+    let src_data = ctx.load_src_blocks(
+        src_ranges,
+        &cmd.src_stash_refs,
+        cmd.src_buffer_map.as_ref(),
+        cmd.src_block_count,
+    )?;
 
     // Step 3: Verify source hash
     if let Some(ref expected_src_hash) = cmd.src_hash {

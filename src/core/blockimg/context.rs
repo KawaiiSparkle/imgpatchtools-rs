@@ -511,8 +511,9 @@ impl CommandContext {
     /// 1. Source image ranges (if provided)
     /// 2. Stash refs (with fault tolerance - continues even if some stashes fail)
     ///
-    /// The data is merged into a single buffer according to `buffer_map` (if provided)
-    /// or concatenated in order.
+    /// `buffer_map` and stash ranges are destination positions in the complete
+    /// source buffer, as in AOSP `MoveRange`. Direct source data is scattered
+    /// first, then stashes fill their positions; the merged buffer is not remapped.
     ///
     /// # Fault Tolerance
     ///
@@ -524,20 +525,48 @@ impl CommandContext {
         ranges: &RangeSet,
         stash_refs: &[(String, RangeSet)],
         buffer_map: Option<&RangeSet>,
+        expected_blocks: Option<u64>,
     ) -> Result<Vec<u8>> {
-        // Calculate total size needed
-        let total_blocks = ranges.blocks();
-        let total_bytes = (total_blocks as usize) * self.block_size;
+        // src_block_count is the size of the *assembled* buffer, not the
+        // number of direct image blocks. Infer the size only for legacy callers.
+        let inferred_blocks = buffer_map
+            .into_iter()
+            .chain(stash_refs.iter().map(|(_, map)| map))
+            .flat_map(|map| map.iter().map(|(_, end)| end))
+            .max()
+            .unwrap_or(0)
+            .max(ranges.blocks());
+        let total_blocks = expected_blocks.unwrap_or(inferred_blocks);
+        ensure!(ranges.blocks() <= total_blocks, "direct source exceeds source buffer");
+        if let Some(map) = buffer_map {
+            ensure!(
+                map.blocks() == ranges.blocks(),
+                "source buffer map has {} blocks, direct source has {}",
+                map.blocks(), ranges.blocks()
+            );
+        }
+        // Validate every destination even if a stash later fails to load.
+        for map in buffer_map.into_iter().chain(stash_refs.iter().map(|(_, map)| map)) {
+            ensure!(
+                map.iter().all(|(_, end)| end <= total_blocks),
+                "source buffer map exceeds declared size of {} blocks", total_blocks
+            );
+        }
+        let total_bytes = usize::try_from(total_blocks)
+            .ok()
+            .and_then(|blocks| blocks.checked_mul(self.block_size))
+            .context("source buffer size overflow")?;
         let mut result = vec![0u8; total_bytes];
 
-        // 1. Load data from source image if available
-        // (When there's no source image, we expect all data to come from stashes)
+        // 1. Read direct image ranges contiguously, then scatter them into the
+        // specified buffer positions. In-place updates read from the target.
         if !ranges.is_empty() {
-            if let Some(ref src) = self.source {
-                let src_data = src.read_ranges(ranges)?;
-                // Copy source data to the beginning of result buffer
-                let copy_len = src_data.len().min(total_bytes);
-                result[..copy_len].copy_from_slice(&src_data[..copy_len]);
+            let src = self.source.as_ref().unwrap_or(&self.target);
+            let src_data = src.read_ranges(ranges)?;
+            if let Some(map) = buffer_map {
+                self.copy_to_buffer(&mut result, map, &src_data)?;
+            } else {
+                result[..src_data.len()].copy_from_slice(&src_data);
             }
         }
 
@@ -548,7 +577,7 @@ impl CommandContext {
                 Ok(Some(stash_data)) => {
                     // Copy stash data to the appropriate location in result buffer
                     // The stash_ranges defines where in the source buffer this data goes
-                    self.copy_stash_to_buffer(&mut result, stash_ranges, &stash_data)?;
+                    self.copy_to_buffer(&mut result, stash_ranges, &stash_data)?;
                 }
                 Ok(None) => {
                     // Non-fatal failure: stash not found or hash mismatch
@@ -568,17 +597,11 @@ impl CommandContext {
             }
         }
 
-        // 3. Apply buffer map if provided
-        // The buffer_map rearranges data from source layout to target layout
-        if let Some(map) = buffer_map {
-            result = self.apply_buffer_map(&result, map)?;
-        }
-
         Ok(result)
     }
 
-    /// Copy stash data to the appropriate location in the result buffer.
-    fn copy_stash_to_buffer(
+    /// Scatter contiguous data into destination ranges (AOSP `MoveRange`).
+    fn copy_to_buffer(
         &self,
         buffer: &mut [u8],
         stash_ranges: &RangeSet,
@@ -616,44 +639,6 @@ impl CommandContext {
         }
 
         Ok(())
-    }
-
-    /// Apply buffer map to rearrange data.
-    /// The buffer_map defines how to rearrange blocks from source layout to target layout.
-    fn apply_buffer_map(&self, buffer: &[u8], map: &RangeSet) -> Result<Vec<u8>> {
-        let block_size = self.block_size;
-        let total_blocks = map.blocks();
-        let total_bytes = (total_blocks as usize) * block_size;
-        let mut result = vec![0u8; total_bytes];
-
-        let mut src_offset = 0usize;
-        let mut result_offset = 0usize;
-
-        for (start, end) in map.iter() {
-            let block_count = (end - start) as usize;
-            let byte_len = block_count * block_size;
-
-            // The map defines which source blocks go to which destination blocks
-            // For now, we assume sequential mapping
-            if src_offset + byte_len > buffer.len() {
-                anyhow::bail!(
-                    "apply_buffer_map: source range exceeds buffer size"
-                );
-            }
-            if result_offset + byte_len > result.len() {
-                anyhow::bail!(
-                    "apply_buffer_map: destination range exceeds result size"
-                );
-            }
-
-            result[result_offset..result_offset + byte_len]
-                .copy_from_slice(&buffer[src_offset..src_offset + byte_len]);
-
-            src_offset += byte_len;
-            result_offset += byte_len;
-        }
-
-        Ok(result)
     }
 
     pub fn load_src_blocks_cow<'a>(

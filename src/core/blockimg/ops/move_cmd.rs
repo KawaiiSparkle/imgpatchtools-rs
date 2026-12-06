@@ -11,6 +11,7 @@
 use crate::core::blockimg::context::CommandContext;
 use crate::core::blockimg::transfer_list::TransferCommand;
 use crate::util::hash;
+use crate::util::rangeset::RangeSet;
 use anyhow::{Context, Result, ensure};
 
 pub fn cmd_move(ctx: &mut CommandContext, cmd: &TransferCommand) -> Result<()> {
@@ -79,16 +80,12 @@ pub fn cmd_move(ctx: &mut CommandContext, cmd: &TransferCommand) -> Result<()> {
                 ctx.target.write_ranges(target_ranges, &src_data)?;
             }
         } else {
-            // No src_hash: just copy directly (zero-allocation if source has mmap)
-            if let Some(ref s) = ctx.source {
-                ctx.target
-                    .copy_ranges(target_ranges, s)
-                    .context("move: failed to copy ranges from source")?;
-            } else {
-                // Self-copy: need to read first since source == target
-                let src_data = ctx.target.read_ranges(src_rs)?;
-                ctx.target.write_ranges(target_ranges, &src_data)?;
-            }
+            // Source and destination ranges need not use the same block indices.
+            // copy_ranges() reads the destination indices from the source file,
+            // so read the actual source ranges before writing (also overlap-safe).
+            let source = ctx.source.as_ref().unwrap_or(&ctx.target);
+            let src_data = source.read_ranges(src_rs)?;
+            ctx.target.write_ranges(target_ranges, &src_data)?;
 
             // Still verify target hash if present
             if let Some(ref expected_tgt_hash) = cmd.target_hash {
@@ -104,12 +101,16 @@ pub fn cmd_move(ctx: &mut CommandContext, cmd: &TransferCommand) -> Result<()> {
         }
     } else {
         // General path: complex case with stash refs or buffer map
-        let src_ranges = cmd
-            .src_ranges
-            .as_ref()
-            .context("move: missing src_ranges for complex path")?;
-        let src_data =
-            ctx.load_src_blocks(src_ranges, &cmd.src_stash_refs, cmd.src_buffer_map.as_ref())?;
+        // A move command may carry only stash refs (src_ranges == "-"); the
+        // source buffer is then built entirely from stashes.
+        let empty_ranges = RangeSet::new();
+        let src_ranges = cmd.src_ranges.as_ref().unwrap_or(&empty_ranges);
+        let src_data = ctx.load_src_blocks(
+            src_ranges,
+            &cmd.src_stash_refs,
+            cmd.src_buffer_map.as_ref(),
+            cmd.src_block_count,
+        )?;
 
         if let Some(ref expected_src_hash) = cmd.src_hash {
             let actual_src_hash = hash::sha1_hex(&src_data);
