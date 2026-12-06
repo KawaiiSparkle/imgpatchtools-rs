@@ -153,6 +153,16 @@ imgpatchtools-rs batch \
   --output ./final_images
 ```
 
+For long incremental chains, add `--prune-versions` to keep only the latest
+image of every partition in the workdir. Superseded intermediate images are
+deleted after each OTA, so a ten-step chain does not require ten copies of a
+multi-gigabyte system image.
+
+On disk-constrained runners, `--in-place` updates the previous version image
+in place instead of copying it first, halving peak image storage. A failed
+update can leave that partition's previous-version file partially modified, so
+use it when the chain can be restarted from its full package if necessary.
+
 ## FAQ
 
 **Q: Why not just use the original AOSP tools?**

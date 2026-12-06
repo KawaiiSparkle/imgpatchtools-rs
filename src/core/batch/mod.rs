@@ -36,6 +36,16 @@ pub struct BatchConfig {
     pub list_only: bool,
     pub caps: HashMap<String, usize>,
     pub excludes: Vec<String>,
+    /// Delete superseded intermediate images after each OTA so that only the
+    /// latest version of each partition stays in the workdir. This is useful
+    /// for long incremental chains where keeping every version would need far
+    /// more disk than the final image set.
+    pub prune_versions: bool,
+    /// Update incremental partition images in place instead of copying the
+    /// previous version to a new working file first. This halves the peak
+    /// image storage, at the cost of leaving a partially updated previous
+    /// version if an OTA fails midway.
+    pub in_place: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +299,9 @@ fn execute_batch(packages: &[OtaPackage], config: &BatchConfig) -> Result<()> {
         println!("  Source: {}", pkg.path.display());
 
         // Prepare source images for incremental (link previous version -> current name).
-        if !pkg.is_full {
+        // In in-place mode the previous version file itself is the target, so
+        // no copy is needed.
+        if !pkg.is_full && !config.in_place {
             timer.start(format!("OTA #{} - Prepare sources", pkg.index));
             prepare_source_images(workdir, pkg.index - 1)?;
             timer.end();
@@ -312,6 +324,9 @@ fn execute_batch(packages: &[OtaPackage], config: &BatchConfig) -> Result<()> {
         // Promote freshly-built images to versioned names.
         timer.start(format!("OTA #{} - Promote images", pkg.index));
         promote_files_to_version(workdir, pkg.index)?;
+        if config.prune_versions {
+            prune_superseded_versions(workdir, pkg.index)?;
+        }
         timer.end();
 
         println!("  OTA #{} completed ({} partitions).", pkg.index, ok.len());
@@ -358,8 +373,12 @@ fn process_partitions(
 
         let kind = detect_partition_kind(&pkg.path, part);
         let result = match kind {
-            PartitionKind::Block => process_block_partition(workdir, &pkg.path, part, pkg.is_full),
-            PartitionKind::Patch => process_patch_partition(workdir, &pkg.path, part, pkg.is_full),
+            PartitionKind::Block => process_block_partition(
+                workdir, &pkg.path, part, pkg.is_full, pkg.index, config.in_place,
+            ),
+            PartitionKind::Patch => process_patch_partition(
+                workdir, &pkg.path, part, pkg.is_full, pkg.index, config.in_place,
+            ),
         };
 
         match result {
@@ -383,6 +402,8 @@ fn process_block_partition(
     ota_path: &Path,
     part: &str,
     is_full: bool,
+    index: usize,
+    in_place: bool,
 ) -> Result<()> {
     let transfer_list = workdir.join(format!("{part}.transfer.list"));
     let new_data = extract_new_data(ota_path, workdir, part)?;
@@ -396,18 +417,28 @@ fn process_block_partition(
         log::info!("{part}: no patch.dat in package, assuming full-OTA `new` only");
     }
 
-    let target = workdir.join(format!("{part}.img"));
-    let source = if is_full {
-        None
+    let (target, source) = if is_full {
+        (workdir.join(format!("{part}.img")), None)
+    } else if in_place {
+        // Update the previous version file itself; block_image_update falls
+        // back to the target as the source when no separate source is given.
+        let previous = workdir.join(format!("{part}.img.{}", index.saturating_sub(1)));
+        if !previous.exists() {
+            bail!(
+                "source image for {part} not found in workdir (missing previous version?)"
+            );
+        }
+        (previous, None)
     } else {
         // Incremental: source is the current (unversioned) image, prepared by
         // prepare_source_images from the previous version.
-        let src = workdir.join(format!("{part}.img"));
-        if src.exists() {
-            Some(src)
+        let current = workdir.join(format!("{part}.img"));
+        let source = if current.exists() {
+            Some(current.clone())
         } else {
             None
-        }
+        };
+        (current, source)
     };
 
     let stash_dir = std::env::temp_dir().join("imgpatchtools-stash");
@@ -424,7 +455,33 @@ fn process_block_partition(
         None,
     )?;
 
+    if !is_full && in_place {
+        let versioned = workdir.join(format!("{part}.img.{index}"));
+        fs::rename(&target, &versioned)
+            .with_context(|| format!("promote in-place image {} -> {}", target.display(), versioned.display()))?;
+    }
+
+    remove_partition_inputs(workdir, part);
     Ok(())
+}
+
+/// Delete per-partition extraction by-products as soon as they are no longer
+/// needed. On multi-GB images this saves several GB per OTA, especially the
+/// compressed `new.dat.br` left behind by the full package.
+fn remove_partition_inputs(workdir: &Path, part: &str) {
+    for suffix in [
+        ".new.dat.br",
+        ".new.dat.lzma",
+        ".new.dat",
+        ".patch.dat",
+        ".transfer.list",
+        ".img.br",
+    ] {
+        let path = workdir.join(format!("{part}{suffix}"));
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Extract the new-data file (`{part}.new.dat` / `.br` / `.lzma`) and return
@@ -446,9 +503,21 @@ fn process_patch_partition(
     ota_path: &Path,
     part: &str,
     is_full: bool,
+    index: usize,
+    in_place: bool,
 ) -> Result<()> {
-    let source = workdir.join(format!("{part}.img"));
-    let target = workdir.join(format!("{part}.img"));
+    let source = if !is_full && in_place
+    {
+        workdir.join(format!("{part}.img.{}", index.saturating_sub(1)))
+    } else {
+        workdir.join(format!("{part}.img"))
+    };
+    let target = if !is_full && in_place
+    {
+        workdir.join(format!("{part}.img.{index}"))
+    } else {
+        workdir.join(format!("{part}.img"))
+    };
 
     // If a full image ships directly (full OTA boot.img/vbmeta.img, or an
     // incremental misc image such as dtb.img), just extract it.  Do this
@@ -467,8 +536,10 @@ fn process_patch_partition(
                     let mut output = fs::File::create(&target)?;
                     std::io::copy(&mut reader, &mut output)
                         .with_context(|| format!("decompress full image {entry}"))?;
+                    let _ = fs::remove_file(&extracted);
                 }
                 log::info!("{part}: extracted full image from package");
+                remove_partition_inputs(workdir, part);
                 return Ok(());
             }
         }
@@ -514,6 +585,8 @@ fn process_patch_partition(
 
     apply::apply_patch(&source, &target, &info.target_sha1, info.target_size, &patch_dest)?;
 
+    let _ = fs::remove_file(&patch_dest);
+    remove_partition_inputs(workdir, part);
     Ok(())
 }
 
@@ -619,6 +692,47 @@ fn promote_files_to_version(workdir: &Path, version: usize) -> Result<()> {
     Ok(())
 }
 
+/// Remove versioned images that are older than `keep_version`.
+///
+/// Only files whose name ends in `.img.<number>` are considered, so direct
+/// images (`.img`) and patch payloads (`.img.p`) are never touched.
+fn prune_superseded_versions(workdir: &Path, keep_version: usize) -> Result<()> {
+    // Collect the partitions that actually have a file for this version.  A
+    // partition that is not touched by the latest OTA must keep its last
+    // available image; deleting it would silently lose data.
+    let mut current: HashSet<String> = HashSet::new();
+    for entry in fs::read_dir(workdir).context("read workdir")? {
+        let entry = entry.context("read dir entry")?;
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let Some((partition, suffix)) = filename.rsplit_once(".img.") else {
+            continue;
+        };
+        if suffix.parse::<usize>() == Ok(keep_version) {
+            current.insert(partition.to_string());
+        }
+    }
+
+    for entry in fs::read_dir(workdir).context("read workdir")? {
+        let entry = entry.context("read dir entry")?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let Some((partition, suffix)) = filename.rsplit_once(".img.") else {
+            continue;
+        };
+        let Ok(version) = suffix.parse::<usize>() else {
+            continue;
+        };
+        if version != keep_version && current.contains(partition) {
+            fs::remove_file(&path)
+                .with_context(|| format!("prune superseded image {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Copy the final-version images into the output directory.
 fn move_final_images(workdir: &Path, output_dir: &Path, version: usize) -> Result<()> {
     let suffix = format!(".img.{version}");
@@ -674,4 +788,30 @@ fn file_stem(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "ota".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn prune_superseded_versions_keeps_only_requested_version() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("system.img"), b"current").unwrap();
+        fs::write(dir.path().join("system.img.0"), b"old").unwrap();
+        fs::write(dir.path().join("system.img.1"), b"new").unwrap();
+        fs::write(dir.path().join("dtb.img.0"), b"untouched").unwrap();
+        fs::write(dir.path().join("boot.img.p"), b"patch").unwrap();
+        fs::write(dir.path().join("system.transfer.list"), b"list").unwrap();
+
+        prune_superseded_versions(dir.path(), 1).unwrap();
+
+        assert!(dir.path().join("system.img.1").exists());
+        assert!(!dir.path().join("system.img.0").exists());
+        assert!(dir.path().join("system.img").exists());
+        assert!(dir.path().join("dtb.img.0").exists());
+        assert!(dir.path().join("boot.img.p").exists());
+        assert!(dir.path().join("system.transfer.list").exists());
+    }
 }

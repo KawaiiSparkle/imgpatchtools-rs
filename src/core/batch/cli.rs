@@ -47,6 +47,17 @@ pub struct BatchArgs {
     /// Show execution plan without actually running anything.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Keep only the latest version of each partition image in the workdir.
+    /// Superseded intermediate images are deleted after every OTA.
+    #[arg(long)]
+    pub prune_versions: bool,
+
+    /// Update incremental images in place instead of copying the previous
+    /// version first. Halves peak image storage; a failed update leaves the
+    /// previous version file partially modified.
+    #[arg(long)]
+    pub in_place: bool,
 }
 
 /// Execute the `batch` subcommand.
@@ -102,6 +113,8 @@ pub fn run(args: &BatchArgs) -> Result<()> {
         list_only: args.list,
         caps,
         excludes,
+        prune_versions: args.prune_versions,
+        in_place: args.in_place,
     };
 
     run_batch_internal(&args.full_ota, &args.inc_otas, &config)
