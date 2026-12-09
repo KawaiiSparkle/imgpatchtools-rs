@@ -116,6 +116,10 @@ pub enum BlockimgCommand {
         /// Path to a resume checkpoint file (last_command).
         #[arg(long)]
         resume_file: Option<PathBuf>,
+
+        /// Keep input files after a successful update (default: remove them).
+        #[arg(long)]
+        keep_inputs: bool,
     },
 
     /// Verify a target image against a transfer list (v4 hashes).
@@ -154,6 +158,7 @@ pub fn run(args: &BlockimgArgs, _verbose: bool) -> Result<()> {
             source,
             stash_dir,
             resume_file,
+            keep_inputs,
         } => {
             let stash_dir = stash_dir.clone().unwrap_or_else(default_stash_dir);
 
@@ -186,9 +191,11 @@ pub fn run(args: &BlockimgArgs, _verbose: bool) -> Result<()> {
                 true, // Default to verbose mode for better user feedback
                 resume_file.as_deref(),
             )?;
-            
-            // Cleanup: remove processed files after successful update
-            cleanup_blockimg_files(&transfer_list, &new_data, &patch_data);
+
+            // Cleanup: remove processed files after successful update unless kept
+            if !keep_inputs {
+                cleanup_blockimg_files(&transfer_list, &new_data, &patch_data);
+            }
             Ok(())
         }
 
@@ -294,4 +301,33 @@ fn remove_if_exists(path: &Path) {
             Err(e) => log::warn!("cleanup: failed to remove {}: {}", path.display(), e),
         }
     }
+}
+
+/// Arguments for the top-level `sdat` subcommand (sdat2img replacement).
+#[derive(Args, Debug, Clone)]
+pub struct SdatArgs {
+    /// Path to the transfer list file (e.g. system.transfer.list).
+    pub transfer_list: PathBuf,
+    /// Path to the new-data file (.new.dat / .new.dat.br / .new.dat.lzma).
+    pub new_data: PathBuf,
+    /// Output raw image path.
+    #[arg(short, long)]
+    pub out: PathBuf,
+}
+
+/// Convert a block-based `.new.dat(.br)/transfer.list` pair into a raw image.
+pub fn run_sdat(args: &SdatArgs) -> Result<()> {
+    let stash_dir = default_stash_dir();
+    let empty_patch = tempfile::NamedTempFile::new().context("create empty patch tempfile")?;
+    update::block_image_update(
+        &args.out,
+        &args.transfer_list,
+        &args.new_data,
+        empty_patch.path(),
+        None,
+        &stash_dir,
+        true,
+        None,
+    )?;
+    Ok(())
 }

@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 
 use imgpatchtools_rs::core::applypatch::cli::ApplypatchArgs;
 use imgpatchtools_rs::core::batch::cli::BatchArgs;
-use imgpatchtools_rs::core::blockimg::cli::BlockimgArgs;
+use imgpatchtools_rs::core::blockimg::cli::{BlockimgArgs, SdatArgs};
 
 const PROJECT_URL: &str = "https://github.com/KawaiiSparkle/imgpatchtools-rs";
 
@@ -36,6 +36,9 @@ struct Cli {
 enum Commands {
     /// Block-image operations (update / verify / range-sha1).
     Blockimg(BlockimgArgs),
+
+    /// Convert .new.dat(.br) + transfer.list into a raw image (sdat2img replacement).
+    Sdat(SdatArgs),
 
     /// Apply a bsdiff / imgdiff patch to a single file.
     Applypatch(ApplypatchArgs),
@@ -69,6 +72,7 @@ fn main() -> ExitCode {
 fn dispatch(cmd: Commands, verbose: bool) -> anyhow::Result<()> {
     match cmd {
         Commands::Blockimg(args) => imgpatchtools_rs::core::blockimg::cli::run(&args, verbose),
+        Commands::Sdat(args) => imgpatchtools_rs::core::blockimg::cli::run_sdat(&args),
         Commands::Applypatch(args) => imgpatchtools_rs::core::applypatch::cli::run(&args, verbose),
         Commands::Batch(args) => imgpatchtools_rs::core::batch::cli::run(&args),
     }

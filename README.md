@@ -192,3 +192,14 @@ This project would not be possible without referencing the excellent work in:
 
 This project is licensed under the **GNU General Public License v3.0**. Please see the
 `LICENSE` file for details.
+
+## `sdat` subcommand (sdat2img replacement)
+
+Convert a block-based block-OTA payload (`.new.dat` / `.new.dat.br` / `.new.dat.lzma` + `.transfer.list`)
+into a raw partition image **without** a pre-existing target, matching `sdat2img` output bit-for-bit:
+
+```bash
+imgpatchtools-rs sdat system.transfer.list system.new.dat.br --out system.img
+```
+
+For the `blockimg update` pipeline, pass `--keep-inputs` to avoid deleting the transfer list / new-data / patch files on success.
