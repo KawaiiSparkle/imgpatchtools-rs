@@ -5,12 +5,18 @@
 //! - Memory < 2GB: Use sync-based (C++ compatible, zero buffer)
 //!
 //! Usage:
-//! ```rust
+//! ```no_run
+//! use imgpatchtools_rs::core::blockimg::new_data_reader::NewDataReader;
+//! use std::path::Path;
+//! # fn main() -> anyhow::Result<()> {
+//! let path = Path::new("system.new.dat");
 //! // Auto-select based on available memory
 //! let reader = NewDataReader::open(path)?;
 //!
 //! // Or explicitly choose:
 //! let reader = NewDataReader::with_sync(path)?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Environment variable (overrides auto-detection):
