@@ -98,6 +98,27 @@ pub fn execute_transfer_list(
         // Reset the intra-command progress tracker
         ctx.blocks_advanced_this_cmd = 0;
 
+        // A target created by this run is zero-filled by `set_len`, so `zero`/
+        // `erase` would only rewrite zeros. Any pre-existing target (in-place
+        // incremental, or an old output file) still needs them to run.
+        if ctx.target_is_new
+            && ctx.source.is_none()
+            && matches!(
+                cmd.cmd_type,
+                crate::core::blockimg::transfer_list::CommandType::Erase
+                    | crate::core::blockimg::transfer_list::CommandType::Zero
+            )
+        {
+            let processed = cmd
+                .target_ranges
+                .as_ref()
+                .map_or(0, |r: &RangeSet| r.blocks());
+            if processed > 0 {
+                ctx.progress.advance(processed);
+            }
+            continue;
+        }
+
         execute_command(registry, ctx, cmd).with_context(|| {
             format!(
                 "command {} (index {}) failed: \"{}\"",

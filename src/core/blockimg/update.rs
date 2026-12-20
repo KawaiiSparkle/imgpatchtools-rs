@@ -58,7 +58,7 @@ pub fn block_image_update(
     
     log_header_info(&tl, effective_total_blocks);
 
-    let mut target = open_or_create_target(target_path, effective_total_blocks, &tl)?;
+    let (mut target, target_is_new) = open_or_create_target(target_path, effective_total_blocks, &tl)?;
 
     let source = open_source(source_path)?;
 
@@ -92,6 +92,7 @@ pub fn block_image_update(
         new_data,
         patch_data,
         progress,
+        target_is_new,
     );
 
     let registry = builtin_registry();
@@ -231,7 +232,10 @@ fn initialise_target_from_source(
     Ok(())
 }
 
-fn open_or_create_target(path: &Path, total_blocks: u64, _tl: &TransferList) -> Result<BlockFile> {
+/// Open the target, or create it if missing. Returns `(file, is_new)`.
+/// `is_new` means the file was created by this call: `set_len` leaves it zero-filled,
+/// so `zero`/`erase` commands are already satisfied and may be skipped.
+fn open_or_create_target(path: &Path, total_blocks: u64, _tl: &TransferList) -> Result<(BlockFile, bool)> {
     let expected_len = total_blocks * BLOCK_SIZE as u64;
 
     if path.exists() {
@@ -266,8 +270,11 @@ fn open_or_create_target(path: &Path, total_blocks: u64, _tl: &TransferList) -> 
                 expected_len
             );
         }
-        return BlockFile::open(path, BLOCK_SIZE)
-            .with_context(|| format!("failed to open target r/w {}", path.display()));
+        return Ok((
+            BlockFile::open(path, BLOCK_SIZE)
+                .with_context(|| format!("failed to open target r/w {}", path.display()))?,
+            false,
+        ));
     }
 
     log::info!(
@@ -283,8 +290,9 @@ fn open_or_create_target(path: &Path, total_blocks: u64, _tl: &TransferList) -> 
                 .with_context(|| format!("failed to create parent dir {}", parent.display()))?;
         }
 
-    BlockFile::create(path, total_blocks, BLOCK_SIZE)
-        .with_context(|| format!("failed to create target {}", path.display()))
+    let file = BlockFile::create(path, total_blocks, BLOCK_SIZE)
+        .with_context(|| format!("failed to create target {}", path.display()))?;
+    Ok((file, true))
 }
 
 fn open_source(path: Option<&Path>) -> Result<Option<BlockFile>> {

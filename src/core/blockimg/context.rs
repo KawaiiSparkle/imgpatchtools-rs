@@ -454,6 +454,8 @@ pub struct CommandContext {
     pub written_blocks: u64,
     pub progress: Box<dyn ProgressReporter>,
     pub blocks_advanced_this_cmd: u64,
+    /// True when the target file was created by this run (zero-filled by `set_len`).
+    pub target_is_new: bool,
     pub(crate) reuse_buffer: Vec<u8>,
 }
 
@@ -468,6 +470,7 @@ impl CommandContext {
         new_data: ParallelNewDataReader,
         patch_data: PatchDataReader,
         progress: Box<dyn ProgressReporter>,
+        target_is_new: bool,
     ) -> Self {
         Self {
             version,
@@ -480,6 +483,7 @@ impl CommandContext {
             written_blocks: 0,
             progress,
             blocks_advanced_this_cmd: 0,
+            target_is_new,
             reuse_buffer: Vec::new(),
         }
     }
